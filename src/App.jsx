@@ -9,95 +9,19 @@ import {
   getMeta,
   setMeta,
 } from './lib/store'
-
-// ---- design tokens: charcoal "reown"-style chrome (see cross stitch references/
-// ui reference.png). Dark rounded panels, monospace UPPERCASE labels, one blue
-// accent for the primary action. Artboard stays light so thread colours stay
-// honest (the designer judges cross-stitch colours against near-white fabric).
-const T = {
-  bg: '#1b1b1d', // charcoal backdrop + sidebar
-  panel: '#1b1b1d', // sidebar
-  panelSolid: '#262629', // section blocks / cards
-  ink: '#f4f4f2', // primary text
-  inkSoft: '#8b8b87', // muted labels
-  line: '#36363c', // hairlines / dotted grid
-  active: '#f4f4f2', // active = light fill, dark text
-  activeInk: '#1b1b1d',
-  accent: '#3d6efb', // reference blue — primary action + active rings
-  pill: '#2c2c31', // input / control background
-  artboard: '#f3f3f0', // the canvas (light, for honest colour)
-  radius: 12,
-  mono: "'SFMono-Regular', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace",
-}
-
-const STORAGE_KEY = 'beadwork3_palettes_v1'
-const DESIGN_KEY = 'beadwork3_design_v1'
-const DESIGNS_KEY = 'beadwork3_designs_v1' // named design slots
-
-// Default preset: the user's own 5 colours (2026-06-11) — soft pink,
-// chartreuse, sky blue, bone, deep violet. (Bead colours may be rich; only
-// the UI chrome must stay muted, spec §7.5.)
-const DEFAULT_PALETTE = ['#F3CEDE', '#D8DA5F', '#8BBEDD', '#F4EEDF', '#4A3772']
-
-const key = (c, r) => `${c},${r}`
-
-// Cross-stitch cell sizes (square, w === h). One cell = one cross = the stated
-// real-world size. Default 3 mm per the user's reference (one cross fits a 3 mm
-// cell). With PACK_X = PACK_Y = 1, the cell pitch equals the cell size, so cells
-// tile edge-to-edge like aida fabric.
-const BEAD_SIZES = [
-  { label: '2 mm', w: 2, h: 2 },
-  { label: '3 mm', w: 3, h: 3 },
-  { label: '4 mm', w: 4, h: 4 },
-]
-
-const HISTORY_MAX = 50 // undo steps (one stroke / fill / selection op = one step)
-
-// New artworks auto-name from the forest (Morii = forest). Pick the next unused
-// name; once the list is exhausted, append a number ("Oak 2"…). Rename anytime.
-const TREE_NAMES = [
-  'Oak', 'Willow', 'Cedar', 'Birch', 'Rowan', 'Alder', 'Hazel', 'Aspen', 'Maple',
-  'Elm', 'Pine', 'Holly', 'Hawthorn', 'Juniper', 'Linden', 'Spruce', 'Larch',
-  'Beech', 'Ash', 'Yew', 'Fern', 'Moss', 'Ivy', 'Bramble', 'Thicket', 'Glade',
-]
-function nextTreeName(usedNames) {
-  const used = new Set(usedNames)
-  for (const t of TREE_NAMES) if (!used.has(t)) return t
-  for (let n = 2; ; n++) for (const t of TREE_NAMES) if (!used.has(`${t} ${n}`)) return `${t} ${n}`
-}
-
-// The view transform is: screen = scale · R(rot) · doc + (tx,ty), where R is a
-// rotation. These invert/apply it so every screen↔document conversion (drawing,
-// hit-test, pinch, zoom) stays correct once the canvas can be rotated.
-function screenToDoc(sx, sy, v) {
-  const dx = sx - v.tx
-  const dy = sy - v.ty
-  const c = Math.cos(v.rot || 0)
-  const s = Math.sin(v.rot || 0)
-  return { x: (c * dx + s * dy) / v.scale, y: (-s * dx + c * dy) / v.scale }
-}
-
-// short "last edited" label for the gallery
-function timeAgo(ts) {
-  if (!ts) return '—'
-  const s = Math.floor((Date.now() - ts) / 1000)
-  if (s < 60) return 'just now'
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m} min ago`
-  const h = Math.floor(m / 60)
-  if (h < 24) return `${h} hr ago`
-  const d = Math.floor(h / 24)
-  if (d < 7) return `${d} day${d > 1 ? 's' : ''} ago`
-  return new Date(ts).toLocaleDateString()
-}
-
-// Fully "packed" view: filled beads are DRAWN this much larger than their true
-// size, so neighbouring beads press together the way real woven beads do and a
-// motif reads as continuous fabric instead of scattered dots. The spacing slider
-// blends from true size (0) up to this (1); beads just kiss at ~1.15, i.e. 0.75
-// on the slider (the default). Pure rendering — bead centres, hit-testing,
-// counts and the printed chart are untouched.
-const PACKED_DRAW = 1.2
+import { T } from './theme'
+import {
+  STORAGE_KEY, DESIGN_KEY, DESIGNS_KEY, DEFAULT_PALETTE,
+  MM_PER, UNIT_LABEL, HISTORY_MAX,
+} from './constants'
+import { key, round2, clampNum, screenToDoc, timeAgo, nextTreeName } from './util'
+import { Pill } from './components/Pill'
+import { HoldButton } from './components/HoldButton'
+import {
+  IconDraw, IconErase, IconSelect, IconLayers,
+  IconEye, IconEyeOff, IconLock, IconUnlock, IconHand,
+} from './components/icons'
+import HandDraw from './components/HandDraw'
 
 export default function Home() {
   // ---- technique ----
@@ -111,8 +35,18 @@ export default function Home() {
 
   // ---- physical model ----
   // Two fixed bead sizes, both 4:5 ratio (width:height). Stated size = bead width.
-  const [beadMM, setBeadMM] = useState({ w: 3, h: 3 }) // 3 mm square cell default (one cross = 3 mm)
+  const [beadMM, setBeadMM] = useState({ w: 2, h: 2 }) // 2 mm square cell default (denser grid; ~12.7-count aida)
   const [canvasCm, setCanvasCm] = useState({ w: 10, h: 7 }) // physical canvas (cm)
+
+  // display unit for BOTH canvas + cell inputs (storage stays cm / mm). Canvas
+  // is stored in cm, cell in mm; these convert to/from the chosen unit so the
+  // pills, labels and status bar all read in cm, mm or inches.
+  const [unit, setUnit] = useState('cm')
+  const canvasToU = (cm) => round2((cm * 10) / MM_PER[unit]) // cm → display
+  const canvasFromU = (v) => (v * MM_PER[unit]) / 10 // display → cm
+  const cellToU = (mm) => round2(mm / MM_PER[unit]) // mm → display
+  const cellFromU = (v) => v * MM_PER[unit] // display → mm
+  const unitStep = unit === 'in' ? 0.25 : unit === 'cm' ? 0.5 : 1
 
   // derived bead/row counts from the physical sizes (same packing as screen)
   const { cols, rows } = useMemo(
@@ -163,8 +97,7 @@ export default function Home() {
   const [beads, setBeads] = useState(() => firstLayerRef.current.beads)
   const [showLayers, setShowLayers] = useState(false)
   const [tool, setTool] = useState('draw') // draw | erase | select
-  const [color, setColor] = useState('#F3CEDE') // starts on the palette's pink
-  const [pack, setPack] = useState(0.75) // 0 = spaced (true size) … 1 = max packed; 0.75 ≈ touching
+  const [color, setColor] = useState('#E62B4A') // starts on the palette's red
   const [brush, setBrush] = useState(1) // brush radius in beads
   const [recentColors, setRecentColors] = useState([]) // up to 5 recently used
   const [selection, setSelection] = useState(() => new Set()) // selected bead keys
@@ -454,7 +387,7 @@ export default function Home() {
   imageZoomAtRef.current = imageZoomAt
 
   // ---- printed-chart settings ----
-  const [printBeadMm, setPrintBeadMm] = useState(8) // fixed bead size on paper (mm)
+  const [printBeadMm] = useState(8) // fixed bead size on paper (mm) — no UI knob yet
   const [exportBg, setExportBg] = useState('transparent') // transparent | screen
   const beadRatio = beadMM.h / beadMM.w
 
@@ -466,14 +399,14 @@ export default function Home() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
       if (raw) setSavedPalettes(JSON.parse(raw))
-    } catch (e) {}
+    } catch (e) { }
   }, [])
 
   const persistPalettes = (list) => {
     setSavedPalettes(list)
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-    } catch (e) {}
+    } catch (e) { }
   }
 
   // ---- mutate beads ----
@@ -634,8 +567,8 @@ export default function Home() {
       if (r < minR) minR = r
     }
     if (!cells.length) return
-    // technique origin snap (3-bead even-snaps for parity; 1-bead is identity)
-    ;({ minC, minR } = tech.snapMotifOrigin(minC, minR))
+      // technique origin snap (3-bead even-snaps for parity; 1-bead is identity)
+      ; ({ minC, minR } = tech.snapMotifOrigin(minC, minR))
     const motif = cells.map(({ c, r, fill }) => ({ dc: c - minC, dr: r - minR, fill }))
     const { dc: offC, dr: offR } = tech.copyStartOffset
     setPlacing({
@@ -712,7 +645,7 @@ export default function Home() {
       if (r > maxR) maxR = r
     }
     if (!cells.length) return
-    ;({ minC, minR } = tech.snapMotifOrigin(minC, minR))
+      ; ({ minC, minR } = tech.snapMotifOrigin(minC, minR))
     const motif = cells.map(({ c, r, fill }) => ({ dc: c - minC, dr: r - minR, fill }))
     // tile pitch = motif size + gap, snapped by the technique (3-bead rounds UP
     // to even for weave parity; 1-bead keeps the exact size)
@@ -767,6 +700,16 @@ export default function Home() {
   // ---- canvas drawing ----
   const canvasRef = useRef(null)
   const wrapRef = useRef(null)
+  // hand-draw (webcam) — toggle + a live API the tracker calls into. The ref is
+  // refreshed every render (below) so the rAF loop never sees stale state.
+  const [handMode, setHandMode] = useState(false)
+  const handApiRef = useRef(null)
+  const spatialFitRef = useRef(false) // fit-to-screen once after spatial reflow
+  const preSpatialView = useRef(null) // editor view, restored on spatial exit
+  // cells the brush currently hovers (pen/mouse only) — a live preview of the
+  // brush footprint drawn in drawScene; kept in a ref so hover repaints go
+  // through the rAF path without a React render. Null = nothing to preview.
+  const hoverCellsRef = useRef(null)
   const DPR = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
 
   // small repeating tile for the transparent-background checker
@@ -811,9 +754,13 @@ export default function Home() {
         tx * DPR, ty * DPR
       )
 
-      // document background (a hidden image falls back to the solid colour)
+      // document background (a hidden image falls back to the solid colour).
+      // In spatial mode we paint NO fabric fill — just the grid floats on the
+      // grey pasteboard (the spatial request: "just a grid on the grey bg").
       const imageShowing = bg.type === 'image' && bgShown && bgImgRef.current
-      if (bg.type === 'solid' || (bg.type === 'image' && !imageShowing)) {
+      if (handMode) {
+        // no document fill
+      } else if (bg.type === 'solid' || (bg.type === 'image' && !imageShowing)) {
         ctx.fillStyle = bg.color
         ctx.fillRect(0, 0, docW, docH)
       } else if (imageShowing) {
@@ -908,7 +855,9 @@ export default function Home() {
           ctx.lineTo(xR, y)
         }
         ctx.lineWidth = 1 / scale
-        ctx.strokeStyle = '#e4e0d6' // light aida thread — not too dark
+        // light aida thread on white; on the grey spatial pasteboard it needs
+        // more contrast to read as a grid
+        ctx.strokeStyle = handMode ? 'rgba(0,0,0,0.28)' : '#e4e0d6'
         ctx.stroke()
       }
 
@@ -949,6 +898,24 @@ export default function Home() {
         }
       }
 
+      // brush footprint preview: faint highlight on the cells the brush would
+      // hit at the cursor (pen/mouse hover only — cleared on press and on
+      // leave). Visibility of system status: the brush size is shown, not just
+      // a number. Muted ink, no accent hue (spec §7.5).
+      const hover = hoverCellsRef.current
+      if (hover && hover.length && !dragging.current) {
+        ctx.fillStyle = 'rgba(27,27,29,0.12)'
+        ctx.strokeStyle = 'rgba(27,27,29,0.45)'
+        ctx.lineWidth = 1.5 / scale
+        for (const { col, row } of hover) {
+          if (!tech.beadExists(col, row)) continue
+          const { cx, cy } = geo.centerFor(col, row)
+          tech.beadPath(ctx, cx, cy, dw, dh, tiltFor(col, row))
+          ctx.fill()
+          ctx.stroke()
+        }
+      }
+
       // live marquee rectangle
       if (marquee) {
         const mx = Math.min(marquee.x0, marquee.x1)
@@ -979,7 +946,7 @@ export default function Home() {
         ctx.globalAlpha = 1
       }
     },
-    [viewport, view, geo, beads, layers, activeId, bg, bgT, bgShown, Bw, Bh, cols, rows, tiltFor, checkerTile, DPR, selection, marquee, pack, placing, tech]
+    [viewport, view, geo, beads, layers, activeId, bg, bgT, bgShown, Bw, Bh, cols, rows, tiltFor, checkerTile, DPR, selection, marquee, placing, tech, handMode]
   )
   drawRef.current = drawScene // the rAF repaint path always uses the latest
 
@@ -1019,7 +986,7 @@ export default function Home() {
   }, [viewport, fitView])
   useEffect(() => {
     fitView()
-  }, [canvasCm.w, canvasCm.h]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [canvasCm.w, canvasCm.h])
 
   // zoom toward a screen point by a factor (keeps that point fixed)
   const zoomAt = useCallback((factor, sx, sy) => {
@@ -1213,6 +1180,7 @@ export default function Home() {
   const onPointerDown = (e) => {
     e.preventDefault()
     canvasRef.current.setPointerCapture?.(e.pointerId)
+    hoverCellsRef.current = null // a press takes over from the hover preview
     if (e.pointerType === 'touch') {
       if (dragging.current || marqueeRef.current) return // palm while pencil draws
       const p = ptFromEvent(e)
@@ -1334,6 +1302,19 @@ export default function Home() {
     }
     if (dragging.current) {
       handleStrokePoint(docFromEvent(e))
+      return
+    }
+    // idle pen/mouse hover → preview the brush footprint (no painting). Fingers
+    // never hover; select/place/marquee don't paint, so skip them.
+    if (e.pointerType !== 'touch' && !placing && !marqueeRef.current &&
+      (tool === 'draw' || tool === 'erase') && canEditRef.current) {
+      const p = docFromEvent(e)
+      const cells = brushCells(p.x, p.y)
+      hoverCellsRef.current = cells.length ? cells : null
+      requestRedraw()
+    } else if (hoverCellsRef.current) {
+      hoverCellsRef.current = null
+      requestRedraw()
     }
   }
 
@@ -1356,6 +1337,61 @@ export default function Home() {
     dragging.current = false
     panning.current = null
     placeDrag.current = null
+  }
+
+  // ---- hand-draw API (consumed by <HandDraw/> via handApiRef) ----------------
+  // Painting reuses the exact pointer-stroke machinery: beginSession snapshots
+  // for history, paintAtClient runs the brush silently, endSession commits the
+  // whole hand stroke as ONE undo step (endDrag does the commit + layer sync).
+  handApiRef.current = {
+    getCanvasRect: () => canvasRef.current?.getBoundingClientRect() || null,
+    beginSession: () => {
+      if (!strokeBase.current) strokeBase.current = beadsRef.current
+    },
+    endSession: () => endDrag(),
+    paintAtClient: (clientX, clientY, mode) => {
+      const cv = canvasRef.current
+      if (!cv || !canEditRef.current) return
+      const rect = cv.getBoundingClientRect()
+      const cx = clientX - rect.left
+      const cy = clientY - rect.top
+      if (cx < 0 || cy < 0 || cx > rect.width || cy > rect.height) return
+      const { x, y } = screenToDoc(cx, cy, view)
+      paintBrush(x, y, mode === 'erase' ? 'erase' : 'draw')
+    },
+    // brush-footprint reticle under the hand cursor — same preview drawScene
+    // shows on pen/mouse hover, so you see the cells the gesture will hit.
+    hoverAtClient: (clientX, clientY) => {
+      const cv = canvasRef.current
+      if (!cv) return
+      const rect = cv.getBoundingClientRect()
+      const cx = clientX - rect.left
+      const cy = clientY - rect.top
+      if (cx < 0 || cy < 0 || cx > rect.width || cy > rect.height) {
+        hoverCellsRef.current = null
+      } else {
+        const { x, y } = screenToDoc(cx, cy, view)
+        const cells = brushCells(x, y)
+        hoverCellsRef.current = cells.length ? cells : null
+      }
+      requestRedraw()
+    },
+    clearHover: () => {
+      if (hoverCellsRef.current) { hoverCellsRef.current = null; requestRedraw() }
+    },
+    // controls surfaced as dwell-activated spatial buttons in the overlay.
+    // clearCanvas is declared further down → wrap so the binding is read lazily.
+    undo, redo,
+    clearCanvas: () => clearCanvas(),
+    color,
+    setColor: (c) => { setColor(c); pushRecent(c) },
+    swatches: [...new Set([color, ...recentColors, ...palette])].slice(0, 10),
+    brush,
+    setBrush: (n) => setBrush(clampNum(Math.round(n), 1, 6)),
+    // grid density via cell size (mm). Smaller cell = more stitches. Clamped to
+    // a practical spatial range (the panel allows 0.5–50).
+    cellMM: beadMM.w,
+    setCellMM: (mm) => { const m = clampNum(round2(mm), 0.5, 10); setBeadMM({ w: m, h: m }) },
   }
 
   // When a two-finger gesture ends, gently snap the rotation to the nearest
@@ -1465,6 +1501,11 @@ export default function Home() {
   }
 
   // ---- background image upload ----
+  // NOTE: fully working, but currently has NO UI trigger (the file input was
+  // dropped). Wire a file <input> / button to this to restore the "reference
+  // image" feature — all the supporting code (adjust mode, export, save/reload)
+  // is intact. See the production-readiness note.
+  // eslint-disable-next-line no-unused-vars
   const onBgImage = (file) => {
     if (!file) return
     // Read as a DATA URL (not a blob URL): data URLs survive save/reload, so the
@@ -1566,7 +1607,7 @@ export default function Home() {
   // one design = one plain object: this is what every save path (quick-save,
   // named slot, exported file) writes and what applyDesign reads back
   const designData = () => ({
-    version: 2, name: designName, technique: techniqueId, canvasCm, beadMM, palette, bg, bgT, bgShown, pack,
+    version: 2, name: designName, technique: techniqueId, unit, canvasCm, beadMM, palette, bg, bgT, bgShown,
     layers: layersRef.current.map((l) => ({
       name: l.name, visible: l.visible, locked: l.locked, beads: [...l.beads.entries()],
     })),
@@ -1582,13 +1623,13 @@ export default function Home() {
     // technique tag: older saves predate it and were all 3-bead (getTechnique
     // falls back to 3-bead for a missing/unknown id)
     setTechniqueId(getTechnique(d.technique).id)
+    if (d.unit && MM_PER[d.unit]) setUnit(d.unit)
     if (d.canvasCm) setCanvasCm(d.canvasCm)
-    // snap to the nearest offered size (older saves may hold removed sizes)
+    // cell size is now a free value (cross-stitch squares stay w === h); just
+    // clamp to the same range the UI allows. Older saves carried a fixed size.
     if (d.beadMM) {
-      const s = BEAD_SIZES.reduce((a, b) =>
-        Math.abs(b.w - d.beadMM.w) < Math.abs(a.w - d.beadMM.w) ? b : a
-      )
-      setBeadMM({ w: s.w, h: s.h })
+      const mm = clampNum(d.beadMM.w, 0.5, 50)
+      setBeadMM({ w: mm, h: mm })
     }
     if (Array.isArray(d.palette)) setPalette(d.palette)
     // older saves may hold the removed on-screen transparent background
@@ -1605,10 +1646,6 @@ export default function Home() {
     }
     if (d.bgT) setBgT(d.bgT)
     if (typeof d.bgShown === 'boolean') setBgShown(d.bgShown)
-    if (typeof d.pack === 'number') setPack(clampNum(d.pack, 0, 1))
-    // older saves stored the Packed/Spaced toggle as a boolean; packed meant
-    // the 1.15× touching look, which is 0.75 on today's wider slider
-    else if (typeof d.packed === 'boolean') setPack(d.packed ? 0.75 : 0)
     if (typeof d.name === 'string') setDesignName(d.name)
     // Build the layer stack: new saves carry `layers`; older single-Map saves
     // and files migrate into one layer.
@@ -1692,15 +1729,15 @@ export default function Home() {
     setScreen('editor')
     const rec = {
       id, updatedAt: Date.now(), version: 2, name, technique: techId,
-      canvasCm, beadMM, palette, pack,
+      unit, canvasCm, beadMM, palette,
       bg: { type: 'solid', color: '#FFFFFF', image: null },
       bgT: { x: 0, y: 0, scale: 1 }, bgShown: true,
       layers: [{ name: 'Layer 1', visible: true, locked: false, beads: [] }],
       activeIndex: 0,
     }
-    putArtwork(rec).catch(() => {})
+    putArtwork(rec).catch(() => { })
     setArtworks((a) => [...a, summarize(rec)])
-    setMeta('lastOpenedId', id).catch(() => {})
+    setMeta('lastOpenedId', id).catch(() => { })
   }
 
   // Open an existing artwork into the editor. Undo history doesn't cross
@@ -1712,7 +1749,7 @@ export default function Home() {
     redoStack.current = []
     setCurrentArtworkId(id)
     setScreen('editor')
-    setMeta('lastOpenedId', id).catch(() => {})
+    setMeta('lastOpenedId', id).catch(() => { })
   }
 
   const renameArtwork = async (id, raw) => {
@@ -1814,11 +1851,10 @@ export default function Home() {
       const rec = { id: currentArtworkId, updatedAt: Date.now(), ...designData() }
       putArtwork(rec)
         .then(() => setArtworks((a) => a.map((x) => (x.id === rec.id ? summarize(rec) : x))))
-        .catch(() => {})
+        .catch(() => { })
     }, 600)
     return () => clearTimeout(saveTimer.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screen, currentArtworkId, layers, canvasCm, beadMM, palette, bg, bgT, bgShown, pack, designName, techniqueId])
+  }, [screen, currentArtworkId, layers, canvasCm, beadMM, palette, bg, bgT, bgShown, designName, techniqueId])
 
   // ---- one-time migration of the old localStorage designs into IndexedDB ----
   const migrateFromLocalStorage = async () => {
@@ -1833,14 +1869,14 @@ export default function Home() {
           }
         }
       }
-    } catch (e) {}
+    } catch (e) { }
     try {
       const d = JSON.parse(localStorage.getItem(DESIGN_KEY) || 'null')
       // the quick-save, unless it's already one of the named slots above
       if (isDesign(d) && !recs.some((r) => JSON.stringify(r.layers) === JSON.stringify(d.layers))) {
         recs.push({ id: uid(), updatedAt: Date.now(), ...d, name: d.name || 'Untitled' })
       }
-    } catch (e) {}
+    } catch (e) { }
     for (const r of recs) await putArtwork(r)
     await setMeta('migrated', true)
   }
@@ -1848,130 +1884,184 @@ export default function Home() {
   // ---- boot: migrate, then reopen the last-edited artwork (or show the gallery) ----
   useEffect(() => {
     let cancelled = false
-    ;(async () => {
-      try {
-        await migrateFromLocalStorage()
-        const all = await listArtworks()
-        if (cancelled) return
-        setArtworks(all.map(summarize))
-        if (!all.length) { setScreen('gallery'); return }
-        const lastId = await getMeta('lastOpenedId')
-        const last =
-          all.find((a) => a.id === lastId) ||
-          all.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
-        if (cancelled) return
-        applyDesign(last)
-        undoStack.current = []
-        redoStack.current = []
-        setCurrentArtworkId(last.id)
-        setScreen('editor')
-      } catch (e) {
-        if (!cancelled) setScreen('gallery')
-      }
-    })()
+      ; (async () => {
+        try {
+          await migrateFromLocalStorage()
+          const all = await listArtworks()
+          if (cancelled) return
+          setArtworks(all.map(summarize))
+          if (!all.length) { setScreen('gallery'); return }
+          const lastId = await getMeta('lastOpenedId')
+          const last =
+            all.find((a) => a.id === lastId) ||
+            all.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0]
+          if (cancelled) return
+          applyDesign(last)
+          undoStack.current = []
+          redoStack.current = []
+          setCurrentArtworkId(last.id)
+          setScreen('editor')
+        } catch (e) {
+          if (!cancelled) setScreen('gallery')
+        }
+      })()
     return () => { cancelled = true }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // ---- spatial hand-draw: go fullscreen on enter, restore on exit. If the
+  // user leaves fullscreen (Esc / browser UI), drop out of hand mode so the
+  // panels come back. Best-effort: requestFullscreen may reject without a
+  // gesture, but the toggle click is one.
+  useEffect(() => {
+    if (handMode) {
+      document.documentElement.requestFullscreen?.().catch(() => {})
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {})
+    }
+    const onFsChange = () => {
+      if (!document.fullscreenElement && handMode) setHandMode(false)
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [handMode])
+
+  // Centre the grid when entering spatial mode (the panels vanish → the
+  // viewport grows), and put the editor view back exactly as it was on exit.
+  useEffect(() => {
+    if (handMode) {
+      preSpatialView.current = view
+      spatialFitRef.current = true
+    } else if (preSpatialView.current) {
+      setView(preSpatialView.current)
+      preSpatialView.current = null
+    }
+  }, [handMode])
+  useEffect(() => {
+    if (handMode && spatialFitRef.current && viewport.w > 2) {
+      spatialFitRef.current = false
+      fitView()
+    }
+  }, [handMode, viewport, fitView])
 
   // ---- UI ----
 
   return (
-    <div className="app">
+    <div className={`app${handMode ? ' spatial' : ''}`}>
       {/* LEFT panel — tools & document. Scrolls; hold-to-clear pinned at the bottom. */}
       <aside className="panel left">
         <div className="panelScroll">
-        <div className="brand">CROSS STITCH<span className="dot" /></div>
-        <div className="sub">{tech.subtitle}</div>
+          <div className="brand">CROSS STITCH<span className="dot" /></div>
+          <div className="sub">{tech.subtitle}</div>
 
-        {!canEdit && (
-          <div className="lockNote">
-            {activeLayer && !activeLayer.visible ? 'Active layer is hidden' : 'Active layer is locked'}
-            {' '}— drawing is off.
-          </div>
-        )}
-
-        {tool !== 'select' && (
-          <div className="brushRow">
-            <span className="brushLabel">Brush</span>
-            <input
-              className="slider"
-              type="range"
-              min="1"
-              max="6"
-              step="1"
-              value={brush}
-              onChange={(e) => setBrush(+e.target.value)}
-            />
-            <span className="brushVal">{brush}</span>
-          </div>
-        )}
-
-        {(tool === 'select' || selection.size > 0 || placing) && (
-          <div className="card selCard">
-            <div className="cardTitle">Selection · {selection.size}</div>
-            <div className="pillRow">
-              <button className="ghost" onClick={recolorSelection} disabled={!selection.size || !canEdit}>Recolour</button>
-              <button className="ghost" onClick={deleteSelection} disabled={!selection.size || !canEdit}>Delete</button>
+          {!canEdit && (
+            <div className="lockNote">
+              {activeLayer && !activeLayer.visible ? 'Active layer is hidden' : 'Active layer is locked'}
+              {' '}— drawing is off.
             </div>
-            {!placing && (
+          )}
+
+          {tool !== 'select' && (
+            <div className="brushRow">
+              <span className="brushLabel">Brush</span>
+              <input
+                className="slider"
+                type="range"
+                min="1"
+                max="6"
+                step="1"
+                value={brush}
+                onChange={(e) => setBrush(+e.target.value)}
+              />
+              <span className="brushVal">{brush}</span>
+            </div>
+          )}
+
+          {(tool === 'select' || selection.size > 0 || placing) && (
+            <div className="card selCard">
+              <div className="cardTitle">Selection · {selection.size}</div>
               <div className="pillRow">
-                <button className="ghost half" onClick={() => startPlacing('copy')} disabled={!selection.size || !canEdit}>Duplicate</button>
-                <button className="ghost half" onClick={() => startPlacing('move')} disabled={!selection.size || !canEdit}>Move</button>
+                <button className="ghost" onClick={recolorSelection} disabled={!selection.size || !canEdit}>Recolour</button>
+                <button className="ghost" onClick={deleteSelection} disabled={!selection.size || !canEdit}>Delete</button>
               </div>
-            )}
-            {placing && (
-              <>
-                <div className="cardTitle small">{placing.mode === 'move' ? 'Moving selection' : 'Placing copy'}</div>
+              {!placing && (
                 <div className="pillRow">
-                  <button className="ghost half" onClick={placeMotif} disabled={!canEdit}>Place</button>
-                  <button className="ghost half" onClick={() => setPlacing(null)}>Cancel</button>
+                  <button className="ghost half" onClick={() => startPlacing('copy')} disabled={!selection.size || !canEdit}>Duplicate</button>
+                  <button className="ghost half" onClick={() => startPlacing('move')} disabled={!selection.size || !canEdit}>Move</button>
                 </div>
-                <div className="hint tip">
-                  {placing.mode === 'move'
-                    ? 'Drag the faded beads to their new spot, then tap Place. Cancel puts them back.'
-                    : 'Drag the faded copy on the canvas, then tap Place. The placed copy stays selected — Duplicate again to keep stamping.'}
-                </div>
-              </>
-            )}
-            {selection.size > 0 && <button className="ghost" onClick={clearSelection}>Clear selection</button>}
-            <div className="cardTitle small">Pattern maker</div>
+              )}
+              {placing && (
+                <>
+                  <div className="cardTitle small">{placing.mode === 'move' ? 'Moving selection' : 'Placing copy'}</div>
+                  <div className="pillRow">
+                    <button className="ghost half" onClick={placeMotif} disabled={!canEdit}>Place</button>
+                    <button className="ghost half" onClick={() => setPlacing(null)}>Cancel</button>
+                  </div>
+                  <div className="hint tip">
+                    {placing.mode === 'move'
+                      ? 'Drag the faded beads to their new spot, then tap Place. Cancel puts them back.'
+                      : 'Drag the faded copy on the canvas, then tap Place. The placed copy stays selected — Duplicate again to keep stamping.'}
+                  </div>
+                </>
+              )}
+              {selection.size > 0 && <button className="ghost" onClick={clearSelection}>Clear selection</button>}
+              <div className="cardTitle small">Pattern maker</div>
+              <div className="pillRow">
+                <button className="ghost" onClick={() => makePattern('grid')} disabled={!selection.size || !canEdit}>Grid</button>
+                <button className="ghost" onClick={() => makePattern('brick')} disabled={!selection.size || !canEdit}>Brick</button>
+                <button className="ghost" onClick={() => makePattern('halfdrop')} disabled={!selection.size || !canEdit}>½ drop</button>
+              </div>
+              <Pill
+                value={patternGap}
+                label="gap beads"
+                onChange={(v) => setPatternGap(clampNum(Math.round(v), 0, 60))}
+              />
+              <div className="hint tip">
+                Drag a box over coloured beads to select a motif, then repeat it
+                across the whole canvas. Gap = empty beads between repeats.
+                Undo removes the pattern.
+              </div>
+            </div>
+          )}
+
+          <div className="hint tip">Drag a palette colour onto the canvas to fill a region.</div>
+
+          <div className="card">
+            <div className="cardTitle">Canvas size</div>
+            <div className="unitRow">
+              {['cm', 'mm', 'in'].map((u) => (
+                <button
+                  key={u}
+                  className={`unitBtn ${unit === u ? 'on' : ''}`}
+                  onClick={() => setUnit(u)}
+                >{u}</button>
+              ))}
+            </div>
             <div className="pillRow">
-              <button className="ghost" onClick={() => makePattern('grid')} disabled={!selection.size || !canEdit}>Grid</button>
-              <button className="ghost" onClick={() => makePattern('brick')} disabled={!selection.size || !canEdit}>Brick</button>
-              <button className="ghost" onClick={() => makePattern('halfdrop')} disabled={!selection.size || !canEdit}>½ drop</button>
+              <Pill value={canvasToU(canvasCm.w)} label={`${UNIT_LABEL[unit]} W`} step={unitStep}
+                onChange={(v) => setCanvasCm((c) => ({ ...c, w: clampNum(canvasFromU(v), 1, 300) }))} />
+              <Pill value={canvasToU(canvasCm.h)} label={`${UNIT_LABEL[unit]} H`} step={unitStep}
+                onChange={(v) => setCanvasCm((c) => ({ ...c, h: clampNum(canvasFromU(v), 1, 300) }))} />
             </div>
-            <Pill
-              value={patternGap}
-              label="gap beads"
-              onChange={(v) => setPatternGap(clampNum(Math.round(v), 0, 60))}
-            />
-            <div className="hint tip">
-              Drag a box over coloured beads to select a motif, then repeat it
-              across the whole canvas. Gap = empty beads between repeats.
-              Undo removes the pattern.
+            {/* Cell size is independent of canvas size: the canvas stays the cm it's
+              set to, and changing the cell just changes how many stitches fit
+              (density). Not on the undo stack — it's a document setting, not an
+              edit, so Ctrl+Z leaves canvas + cell size alone. */}
+            <div className="cardTitle small">Cell size</div>
+            <div className="pillRow">
+              <Pill value={cellToU(beadMM.w)} label={`${UNIT_LABEL[unit]} / stitch`} step={unitStep}
+                onChange={(v) => { const mm = clampNum(cellFromU(v), 0.5, 50); setBeadMM({ w: mm, h: mm }) }} />
             </div>
+            <div className="hint">≈ {cols} × {rows} stitches · pinch / scroll to zoom · finger / space-drag to pan · 2-finger tap undo · 3-finger tap redo</div>
           </div>
-        )}
 
-        <div className="hint tip">Drag a palette colour onto the canvas to fill a region.</div>
-
-        <div className="card">
-          <div className="cardTitle">Canvas size</div>
-          <div className="pillRow">
-            <Pill value={canvasCm.w} label="cm W" onChange={(v) => setCanvasCm((c) => ({ ...c, w: clampNum(v, 1, 300) }))} />
-            <Pill value={canvasCm.h} label="cm H" onChange={(v) => setCanvasCm((c) => ({ ...c, h: clampNum(v, 1, 300) }))} />
+          <div className="card">
+            <div className="cardTitle">Fabric colour</div>
+            <div className="colorTop">
+              <input type="color" value={bg.color} onChange={(e) => setBg((b) => ({ ...b, type: 'solid', color: e.target.value }))} className="bigSwatch" />
+              <Pill value={bg.color} label="hex" text onChange={(v) => setBg((b) => ({ ...b, type: 'solid', color: v }))} />
+            </div>
+            <div className="hint">The fabric the stitches sit on. Default white.</div>
           </div>
-          <div className="hint">≈ {cols} × {rows} stitches · pinch / scroll to zoom · finger / space-drag to pan · 2-finger tap undo · 3-finger tap redo</div>
-        </div>
-
-        <div className="card">
-          <div className="cardTitle">Fabric colour</div>
-          <div className="colorTop">
-            <input type="color" value={bg.color} onChange={(e) => setBg((b) => ({ ...b, type: 'solid', color: e.target.value }))} className="bigSwatch" />
-            <Pill value={bg.color} label="hex" text onChange={(v) => setBg((b) => ({ ...b, type: 'solid', color: v }))} />
-          </div>
-          <div className="hint">The fabric the stitches sit on. Default white.</div>
-        </div>
         </div>
 
         <div className="saveCluster">
@@ -1988,6 +2078,9 @@ export default function Home() {
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerCancel}
+            onPointerLeave={() => {
+              if (hoverCellsRef.current) { hoverCellsRef.current = null; requestRedraw() }
+            }}
           />
           {/* floating tool strip — right edge, under a right-handed iPad user's
               hand (locked iPad-pass decision #4). Big ≥44px touch targets. */}
@@ -2009,6 +2102,14 @@ export default function Home() {
             ))}
             <span className="stripSep" />
             <button
+              className={`stripBtn ${handMode ? 'on' : ''}`}
+              onClick={() => setHandMode((v) => !v)}
+              title="Hand draw (webcam)"
+            >
+              <IconHand />
+              <span>Hand</span>
+            </button>
+            <button
               className={`stripBtn ${showLayers ? 'on' : ''}`}
               onClick={() => setShowLayers((v) => !v)}
               title="Layers"
@@ -2017,6 +2118,11 @@ export default function Home() {
               <span>Layers</span>
             </button>
           </div>
+
+          {handMode && (
+            <HandDraw apiRef={handApiRef} brush={brush} cols={cols} rows={rows}
+              cellMM={beadMM.w} onClose={() => setHandMode(false)} />
+          )}
 
           {/* floating Procreate-style layers panel (sits left of the tool strip) */}
           {showLayers && (
@@ -2028,38 +2134,38 @@ export default function Home() {
               <div className="layersList">
                 {/* top of the stack shows first (array is bottom→top) */}
                 {[...layers].reverse().map((l) => (
-                    <div
-                      key={l.id}
-                      className={`layerRow ${l.id === activeId ? 'on' : ''}`}
-                      onClick={() => switchLayer(l.id)}
+                  <div
+                    key={l.id}
+                    className={`layerRow ${l.id === activeId ? 'on' : ''}`}
+                    onClick={() => switchLayer(l.id)}
+                  >
+                    <button
+                      className="lpEye"
+                      onClick={(e) => { e.stopPropagation(); toggleVisible(l.id) }}
+                      title={l.visible ? 'Hide layer' : 'Show layer'}
                     >
-                      <button
-                        className="lpEye"
-                        onClick={(e) => { e.stopPropagation(); toggleVisible(l.id) }}
-                        title={l.visible ? 'Hide layer' : 'Show layer'}
-                      >
-                        {l.visible ? <IconEye /> : <IconEyeOff />}
-                      </button>
-                      <span
-                        className="lpName"
-                        onDoubleClick={() => {
-                          const name = window.prompt('Rename layer:', l.name)
-                          if (name !== null) renameLayer(l.id, name.trim() || l.name)
-                        }}
-                        title="Double-click to rename"
-                      >
-                        {l.name}
-                        {l.locked && <em className="lpLockTag">locked</em>}
-                      </span>
-                      <span className="lpCount">{l.beads.size}</span>
-                      <button
-                        className="lpLock"
-                        onClick={(e) => { e.stopPropagation(); toggleLock(l.id) }}
-                        title={l.locked ? 'Unlock layer' : 'Lock layer'}
-                      >
-                        {l.locked ? <IconLock /> : <IconUnlock />}
-                      </button>
-                    </div>
+                      {l.visible ? <IconEye /> : <IconEyeOff />}
+                    </button>
+                    <span
+                      className="lpName"
+                      onDoubleClick={() => {
+                        const name = window.prompt('Rename layer:', l.name)
+                        if (name !== null) renameLayer(l.id, name.trim() || l.name)
+                      }}
+                      title="Double-click to rename"
+                    >
+                      {l.name}
+                      {l.locked && <em className="lpLockTag">locked</em>}
+                    </span>
+                    <span className="lpCount">{l.beads.size}</span>
+                    <button
+                      className="lpLock"
+                      onClick={(e) => { e.stopPropagation(); toggleLock(l.id) }}
+                      title={l.locked ? 'Unlock layer' : 'Lock layer'}
+                    >
+                      {l.locked ? <IconLock /> : <IconUnlock />}
+                    </button>
+                  </div>
                 ))}
               </div>
               <div className="layerActions">
@@ -2096,7 +2202,7 @@ export default function Home() {
           </div>
         </div>
         <div className="stageInfo">
-          {cols} × {rows} STITCHES · {canvasCm.w}×{canvasCm.h} CM · CELL {beadMM.w}×{beadMM.h} MM · {Math.round(view.scale * 100)}%
+          {cols} × {rows} STITCHES · {canvasToU(canvasCm.w)}×{canvasToU(canvasCm.h)} {UNIT_LABEL[unit].toUpperCase()} · CELL {cellToU(beadMM.w)} {UNIT_LABEL[unit].toUpperCase()} · {Math.round(view.scale * 100)}%
           {view.rot ? ` · ${(((Math.round(view.rot * 180 / Math.PI) % 360) + 360) % 360)}°` : ''}
         </div>
       </main>
@@ -2106,125 +2212,125 @@ export default function Home() {
       <aside className="panel right">
         <div className="panelScroll">
 
-        {/* Colour */}
-        <div className="card">
-          <div className="cardTitle">Colour</div>
-          <div className="colorTop">
-            <input
-              type="color"
-              value={color}
-              onChange={(e) => setColor(e.target.value)}
-              className="bigSwatch"
-            />
-            <Pill value={color} label="hex" text onChange={(v) => setColor(v)} />
-          </div>
-          {recentColors.length > 0 && (
-            <>
-              <div className="cardTitle small">Recent</div>
-              <div className="swatches">
-                {recentColors.map((c, i) => (
-                  <button
-                    key={i}
-                    className={`sw ${c === color ? 'on' : ''}`}
-                    style={{ background: c }}
-                    onPointerDown={onSwatchDown(c)}
-                    onPointerMove={onSwatchMove}
-                    onPointerUp={onSwatchUp}
-                    onPointerCancel={onSwatchCancel}
-                    title={c}
-                  />
-                ))}
-              </div>
-            </>
-          )}
-          <div className="cardTitle small">Palette</div>
-          <div className="swatches">
-            {palette.map((c, i) => (
-              <button
-                key={i}
-                className={`sw ${c === color ? 'on' : ''}`}
-                style={{ background: c }}
-                onPointerDown={onSwatchDown(c)}
-                onPointerMove={onSwatchMove}
-                onPointerUp={onSwatchUp}
-                onPointerCancel={onSwatchCancel}
-                title={`${c} — tap to pick, drag onto canvas to fill`}
+          {/* Colour */}
+          <div className="card">
+            <div className="cardTitle">Colour</div>
+            <div className="colorTop">
+              <input
+                type="color"
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                className="bigSwatch"
               />
-            ))}
-            <button
-              className="sw add"
-              title="Add current colour"
-              onClick={() => setPalette((p) => (p.includes(color) ? p : [...p, color]))}
-            >+</button>
-          </div>
-          <button
-            className="ghost"
-            onClick={() => {
-              const name = window.prompt('Name this palette:')
-              if (name) persistPalettes([...savedPalettes, { name, colors: palette }])
-            }}
-          >Save current palette</button>
-          {savedPalettes.length > 0 && (
-            <>
-              <div className="cardTitle small">Saved palettes — click to load</div>
-              <div className="savedList">
-                {savedPalettes.map((p, i) => (
-                  <div className="savedItem" key={i}>
+              <Pill value={color} label="hex" text onChange={(v) => setColor(v)} />
+            </div>
+            {recentColors.length > 0 && (
+              <>
+                <div className="cardTitle small">Recent</div>
+                <div className="swatches">
+                  {recentColors.map((c, i) => (
                     <button
-                      className="savedApply"
-                      onClick={() => setPalette(p.colors)}
-                      title={`Load “${p.name}”`}
-                    >
-                      <span className="savedName">{p.name}</span>
-                      <span className="savedSw">
-                        {p.colors.slice(0, 12).map((c, j) => (
-                          <i key={j} style={{ background: c }} />
-                        ))}
-                      </span>
-                    </button>
-                    <button
-                      className="x"
-                      title="Delete palette"
-                      onClick={() => persistPalettes(savedPalettes.filter((_, k) => k !== i))}
-                    >×</button>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-
-        {/* This artwork — name + auto-save status + a file to move it elsewhere */}
-        <div className="card">
-          <div className="cardTitle">This artwork</div>
-          <Pill value={designName} label="name" text onChange={setDesignName} />
-          <button className="ghost" onClick={() => setScreen('gallery')}>← My artworks</button>
-          <button className="ghost" onClick={exportDesignFile}>Export this artwork</button>
-          <div className="hint tip">
-            Saves itself automatically. Open another, or manage all your artworks,
-            from My artworks. Export to back up or move to another device.
-          </div>
-        </div>
-
-        {/* Export — PNG chart for the artisan */}
-        <div className="card">
-          <div className="cardTitle">Export — chart PNG</div>
-          <div className="segmented">
-            {[
-              ['transparent', 'Transparent'],
-              ['screen', 'On-screen'],
-            ].map(([id, label]) => (
+                      key={i}
+                      className={`sw ${c === color ? 'on' : ''}`}
+                      style={{ background: c }}
+                      onPointerDown={onSwatchDown(c)}
+                      onPointerMove={onSwatchMove}
+                      onPointerUp={onSwatchUp}
+                      onPointerCancel={onSwatchCancel}
+                      title={c}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+            <div className="cardTitle small">Palette</div>
+            <div className="swatches">
+              {palette.map((c, i) => (
+                <button
+                  key={i}
+                  className={`sw ${c === color ? 'on' : ''}`}
+                  style={{ background: c }}
+                  onPointerDown={onSwatchDown(c)}
+                  onPointerMove={onSwatchMove}
+                  onPointerUp={onSwatchUp}
+                  onPointerCancel={onSwatchCancel}
+                  title={`${c} — tap to pick, drag onto canvas to fill`}
+                />
+              ))}
               <button
-                key={id}
-                className={`seg ${exportBg === id ? 'on' : ''}`}
-                onClick={() => setExportBg(id)}
-              >
-                {label}
-              </button>
-            ))}
+                className="sw add"
+                title="Add current colour"
+                onClick={() => setPalette((p) => (p.includes(color) ? p : [...p, color]))}
+              >+</button>
+            </div>
+            <button
+              className="ghost"
+              onClick={() => {
+                const name = window.prompt('Name this palette:')
+                if (name) persistPalettes([...savedPalettes, { name, colors: palette }])
+              }}
+            >Save current palette</button>
+            {savedPalettes.length > 0 && (
+              <>
+                <div className="cardTitle small">Saved palettes — click to load</div>
+                <div className="savedList">
+                  {savedPalettes.map((p, i) => (
+                    <div className="savedItem" key={i}>
+                      <button
+                        className="savedApply"
+                        onClick={() => setPalette(p.colors)}
+                        title={`Load “${p.name}”`}
+                      >
+                        <span className="savedName">{p.name}</span>
+                        <span className="savedSw">
+                          {p.colors.slice(0, 12).map((c, j) => (
+                            <i key={j} style={{ background: c }} />
+                          ))}
+                        </span>
+                      </button>
+                      <button
+                        className="x"
+                        title="Delete palette"
+                        onClick={() => persistPalettes(savedPalettes.filter((_, k) => k !== i))}
+                      >×</button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
-          <div className="hint">One sheet · outlined beads · numbers + guides every 10 · colour key.</div>
-        </div>
+
+          {/* This artwork — name + auto-save status + a file to move it elsewhere */}
+          <div className="card">
+            <div className="cardTitle">This artwork</div>
+            <Pill value={designName} label="name" text onChange={setDesignName} />
+            <button className="ghost" onClick={() => setScreen('gallery')}>← My artworks</button>
+            <button className="ghost" onClick={exportDesignFile}>Export this artwork</button>
+            <div className="hint tip">
+              Saves itself automatically. Open another, or manage all your artworks,
+              from My artworks. Export to back up or move to another device.
+            </div>
+          </div>
+
+          {/* Export — PNG chart for the artisan */}
+          <div className="card">
+            <div className="cardTitle">Export — chart PNG</div>
+            <div className="segmented">
+              {[
+                ['transparent', 'Transparent'],
+                ['screen', 'On-screen'],
+              ].map(([id, label]) => (
+                <button
+                  key={id}
+                  className={`seg ${exportBg === id ? 'on' : ''}`}
+                  onClick={() => setExportBg(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="hint">One sheet · outlined beads · numbers + guides every 10 · colour key.</div>
+          </div>
 
         </div>
 
@@ -2299,6 +2405,9 @@ export default function Home() {
       )}
 
       <style jsx global>{`
+        /* strong ease-out (Emil) — more punch than the CSS default 'ease'. Used
+           for press feedback + control transitions across the app. */
+        :root { --ease-out: cubic-bezier(0.23, 1, 0.32, 1); }
         html, body, #root { height: 100%; margin: 0; }
         body {
           background: ${T.bg};
@@ -2319,14 +2428,23 @@ export default function Home() {
       <style jsx>{`
         /* 100dvh = the REAL visible height on iPad Safari (100vh hides behind
            the browser chrome and cut off the bottom buttons) */
-        .app { display: flex; height: 100vh; height: 100dvh; overflow: hidden; }
+        /* dell-1996: the literal black page frame — the whole tool sits inside it */
+        .app { display: flex; height: 100vh; height: 100dvh; overflow: hidden;
+          border: 7px solid #000; }
+        /* spatial hand-draw: the grid takes the whole frame, chrome steps aside
+           so the only UI is the dwell overlay (rendered by <HandDraw/>). */
+        .app.spatial .panel,
+        .app.spatial .toolStrip { display: none; }
+        .app.spatial { border-width: 0; }
+        /* spatial backdrop: a clean white field (grid floats on white) */
+        .app.spatial .pasteboard { background: #fff; }
 
         /* floating swatch following the pointer during a colour drag */
         .dragGhost {
           position: fixed; z-index: 40; width: 30px; height: 30px;
           border-radius: 10px; pointer-events: none;
           transform: translate(-50%, -130%);
-          border: 2px solid #ffffff; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+          border: 2px solid #000;
         }
         .stage {
           flex: 1; display: flex; flex-direction: column;
@@ -2336,7 +2454,7 @@ export default function Home() {
            scrollbars. The viewport-sized canvas fills it; pan/zoom is a transform. */
         .pasteboard {
           position: relative; flex: 1; min-height: 0; overflow: hidden;
-          background: #161618;
+          background: #d9d9d9;
         }
         .board { display: block; touch-action: none; cursor: crosshair; }
         .board.grab { cursor: grab; }
@@ -2345,14 +2463,13 @@ export default function Home() {
           display: flex; align-items: center; gap: 2px;
           background: ${T.panelSolid};
           border-radius: 14px; padding: 4px;
-          box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+          border: 1px solid #000;
         }
         .zoomCtl button {
           border: none; background: none; color: ${T.ink}; cursor: pointer;
-          font-family: ${T.mono}; font-size: 14px; width: 30px; height: 26px;
+          font-family: ${T.ui}; font-size: 14px; width: 30px; height: 26px;
           border-radius: 4px;
         }
-        .zoomCtl button:hover { background: #34343a; }
         .zoomCtl .zval { width: 54px; font-size: 11px; }
         .zsep { width: 1px; height: 18px; background: ${T.line}; margin: 0 3px; }
 
@@ -2362,12 +2479,12 @@ export default function Home() {
           display: flex; align-items: center; gap: 12px;
           background: ${T.panelSolid}; border: 1px solid ${T.accent};
           border-radius: ${T.radius}px; padding: 8px 12px;
-          font-family: ${T.mono}; font-size: 9px; letter-spacing: 0.08em;
+          font-family: ${T.ui}; font-size: 9px; letter-spacing: 0.08em;
           color: ${T.ink}; white-space: nowrap;
         }
         .adjustBar button {
           border: none; background: ${T.accent}; color: #fff; cursor: pointer;
-          font-family: ${T.mono}; font-size: 10px; font-weight: 700;
+          font-family: ${T.ui}; font-size: 10px; font-weight: 700;
           letter-spacing: 0.08em; padding: 6px 14px; border-radius: 4px;
         }
 
@@ -2377,7 +2494,7 @@ export default function Home() {
           display: flex; flex-direction: column; gap: 5px;
           background: ${T.panelSolid};
           border-radius: 18px; padding: 6px;
-          box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+          border: 1px solid #000;
         }
         .stripBtn {
           width: 56px; height: 56px;
@@ -2385,12 +2502,11 @@ export default function Home() {
           justify-content: center; gap: 4px;
           border: none; background: none; color: ${T.inkSoft};
           border-radius: 5px; cursor: pointer;
-          font-family: ${T.mono}; font-size: 8px; text-transform: uppercase;
-          letter-spacing: 0.08em; transition: all 0.12s;
+          font-family: ${T.ui}; font-size: 8px; text-transform: uppercase;
+          letter-spacing: 0.08em;
         }
-        .stripBtn:hover { color: ${T.ink}; background: #34343a; }
         .stripBtn.on {
-          color: ${T.ink}; background: #2f2f35;
+          color: ${T.activeInk}; background: ${T.active};
           box-shadow: inset 0 0 0 1px ${T.accent};
         }
         .stripBtn.on svg { color: ${T.accent}; }
@@ -2403,18 +2519,17 @@ export default function Home() {
           display: flex; flex-direction: column;
           background: ${T.panelSolid};
           border-radius: 18px; padding: 10px;
-          box-shadow: 0 12px 34px rgba(0,0,0,0.5); z-index: 20;
+          border: 1px solid #000; z-index: 20;
         }
         .layersHead {
           display: flex; align-items: center; justify-content: space-between;
-          font-family: ${T.mono}; font-size: 10px; letter-spacing: 0.12em;
+          font-family: ${T.ui}; font-size: 10px; letter-spacing: 0.12em;
           color: ${T.inkSoft}; padding: 2px 4px 8px;
         }
         .lpAdd {
           border: none; background: ${T.pill}; color: ${T.ink}; cursor: pointer;
           width: 24px; height: 24px; border-radius: 6px; font-size: 17px; line-height: 1;
         }
-        .lpAdd:hover { background: #34343a; }
         .layersList {
           display: flex; flex-direction: column; gap: 4px;
           overflow-y: auto; -webkit-overflow-scrolling: touch; min-height: 0;
@@ -2424,21 +2539,19 @@ export default function Home() {
           background: ${T.pill}; border-radius: 7px; padding: 7px 8px;
           cursor: pointer; border: 1px solid transparent; transition: background 0.12s;
         }
-        .layerRow:hover { background: #34343a; }
-        .layerRow.on { border-color: ${T.accent}; background: #2f2f35; }
+        .layerRow.on { border-color: ${T.accent}; background: #f6f6f6; }
         .lpEye, .lpLock {
           flex-shrink: 0; border: none; background: none; cursor: pointer;
           color: ${T.inkSoft}; display: flex; align-items: center; padding: 2px;
         }
-        .lpEye:hover, .lpLock:hover { color: ${T.ink}; }
         .lpName {
-          flex: 1; min-width: 0; font-family: ${T.mono}; font-size: 11px;
+          flex: 1; min-width: 0; font-family: ${T.ui}; font-size: 11px;
           color: ${T.ink}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
           display: flex; align-items: baseline; gap: 6px;
         }
         .lpLockTag { font-size: 8px; font-style: normal; color: ${T.inkSoft};
           text-transform: uppercase; letter-spacing: 0.08em; }
-        .lpCount { flex-shrink: 0; font-family: ${T.mono}; font-size: 9px; color: ${T.inkSoft}; }
+        .lpCount { flex-shrink: 0; font-family: ${T.ui}; font-size: 9px; color: ${T.inkSoft}; }
         .layerActions {
           display: flex; gap: 4px; padding-top: 8px; margin-top: 6px;
           border-top: 1px solid ${T.line};
@@ -2446,22 +2559,21 @@ export default function Home() {
         .layerActions button {
           flex: 1; min-width: 0; border: none; background: ${T.pill}; color: ${T.ink};
           cursor: pointer; border-radius: 6px; padding: 7px 2px;
-          font-family: ${T.mono}; font-size: 9px; letter-spacing: 0.02em;
+          font-family: ${T.ui}; font-size: 9px; letter-spacing: 0.02em;
         }
-        .layerActions button:hover { background: #34343a; }
         .layerActions button:disabled { opacity: 0.3; cursor: not-allowed; }
-        .lpHint { font-family: ${T.mono}; font-size: 8.5px; color: ${T.inkSoft};
+        .lpHint { font-family: ${T.ui}; font-size: 8.5px; color: ${T.inkSoft};
           line-height: 1.5; padding: 8px 4px 2px; }
 
         /* active-layer-not-editable banner (left panel) */
         .lockNote {
-          background: #2f2f35; border: 1px solid ${T.accent};
+          background: #ffffff; border: 1px solid ${T.accent};
           border-radius: ${T.radius}px; padding: 8px 10px;
-          font-family: ${T.mono}; font-size: 9px; letter-spacing: 0.04em;
+          font-family: ${T.ui}; font-size: 9px; letter-spacing: 0.04em;
           color: ${T.ink}; line-height: 1.5;
         }
         .stageInfo {
-          flex-shrink: 0; color: ${T.inkSoft}; font-size: 10px; font-family: ${T.mono};
+          flex-shrink: 0; color: ${T.inkSoft}; font-size: 10px; font-family: ${T.ui};
           text-transform: uppercase; letter-spacing: 0.08em;
           padding: 9px 16px; border-top: 1px solid ${T.line}; background: ${T.bg};
         }
@@ -2485,23 +2597,33 @@ export default function Home() {
           padding-top: 11px; border-top: 1px solid ${T.line};
         }
         .brand {
-          font-size: 18px; font-weight: 700; letter-spacing: 0.04em;
-          font-family: ${T.mono}; display: inline-flex; align-items: center;
+          font-size: 21px; font-weight: 900; letter-spacing: 0; text-transform: uppercase;
+          font-family: ${T.display}; display: inline-flex; align-items: center;
         }
         .dot {
           width: 8px; height: 8px; border-radius: 50%;
           background: ${T.accent}; margin-left: 7px;
         }
         .sub { color: ${T.inkSoft}; font-size: 10px; margin-top: -8px;
-          font-family: ${T.mono}; letter-spacing: 0.12em; }
+          font-family: ${T.ui}; letter-spacing: 0.12em; }
 
         .tip { color: ${T.inkSoft}; opacity: 0.8; }
 
+        /* unit selector (cm / mm / in) — muted, active = tone not hue (spec §7.5) */
+        .unitRow { display: flex; gap: 4px; margin-bottom: 8px; }
+        .unitBtn {
+          flex: 1; padding: 6px 0; border: 1px solid ${T.line}; background: ${T.pill};
+          color: ${T.inkSoft}; border-radius: 8px; cursor: pointer;
+          font-family: ${T.ui}; font-size: 11px; text-transform: uppercase;
+          letter-spacing: 0.06em; -webkit-user-select: none; user-select: none;
+        }
+        .unitBtn.on { background: ${T.active}; color: ${T.activeInk}; border-color: ${T.active}; font-weight: 700; }
+
         /* brush size slider */
         .brushRow { display: flex; align-items: center; gap: 10px; padding: 2px 2px; }
-        .brushLabel { font-family: ${T.mono}; font-size: 10px; text-transform: uppercase;
+        .brushLabel { font-family: ${T.ui}; font-size: 10px; text-transform: uppercase;
           letter-spacing: 0.1em; color: ${T.inkSoft}; }
-        .brushVal { font-family: ${T.mono}; font-size: 12px; color: ${T.ink}; width: 12px; text-align: right; }
+        .brushVal { font-family: ${T.ui}; font-size: 12px; color: ${T.ink}; width: 12px; text-align: right; }
         /* min-width: 0 — a range input refuses to flex-shrink below its ~129px
            built-in size otherwise, which made the left panel scroll sideways */
         .slider { flex: 1; min-width: 0; -webkit-appearance: none; appearance: none; height: 3px;
@@ -2514,21 +2636,22 @@ export default function Home() {
         /* selection actions */
         .selCard .pillRow { gap: 7px; }
         .ghost:disabled { opacity: 0.35; cursor: not-allowed; }
-        .ghost:disabled:hover { background: ${T.pill}; }
 
-        /* accessibility: clear keyboard focus ring on every control */
-        .panel button:focus-visible, .panel input:focus-visible,
-        .panel label:focus-within { outline: 2px solid ${T.accent}; outline-offset: 1px; }
+        /* accessibility: a clear keyboard focus ring on EVERY control — not just
+           the side panels (the tool strip, zoom pill, gallery and modal need it
+           too). :focus-visible shows it for keyboard use without ringing on tap. */
+        button:focus-visible, input:focus-visible, label:focus-within,
+        [tabindex]:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 1px; }
 
         .card {
           background: ${T.panelSolid};
-          border-radius: 16px;
+          border: 1px solid ${T.line};
           padding: 16px; display: flex; flex-direction: column; gap: 11px;
         }
         .cardTitle { font-size: 10px; font-weight: 600; color: ${T.inkSoft};
-          font-family: ${T.mono}; text-transform: uppercase; letter-spacing: 0.1em; }
+          font-family: ${T.ui}; text-transform: uppercase; letter-spacing: 0.1em; }
         .cardTitle.small { margin-top: 4px; }
-        .hint { font-size: 10px; color: ${T.inkSoft}; font-family: ${T.mono};
+        .hint { font-size: 10px; color: ${T.inkSoft}; font-family: ${T.ui};
           letter-spacing: 0.02em; line-height: 1.5; }
 
         .segmented { display: flex; gap: 6px; }
@@ -2538,7 +2661,6 @@ export default function Home() {
           border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 600;
           transition: background 0.12s;
         }
-        .seg:hover { background: #34343a; }
         .seg.on { background: ${T.active}; color: ${T.activeInk}; }
 
         .pillRow { display: flex; gap: 8px; }
@@ -2567,32 +2689,26 @@ export default function Home() {
           background: ${T.pill}; border: none; border-radius: 8px; padding: 7px 9px;
           cursor: pointer; text-align: left; transition: background 0.12s;
         }
-        .savedApply:hover { background: #34343a; }
-        .savedName { font-family: ${T.mono}; font-size: 10px; color: ${T.ink};
+        .savedName { font-family: ${T.ui}; font-size: 10px; color: ${T.ink};
           text-transform: uppercase; letter-spacing: 0.06em; }
         .savedSw { display: flex; flex-wrap: wrap; gap: 3px; }
         .savedSw i { width: 14px; height: 14px; border-radius: 3px; display: block;
           box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08); }
         .x { background: none; border: none; color: ${T.inkSoft}; cursor: pointer;
           font-size: 16px; padding: 0 5px; }
-        .x:hover { color: ${T.accent}; }
-
         .ghost, .fileBtn {
           padding: 10px; border: none; background: ${T.pill};
           color: ${T.ink}; border-radius: 10px; cursor: pointer; font-size: 13px;
           font-weight: 600; text-align: center; display: block; transition: background 0.12s;
         }
-        .ghost:hover, .fileBtn:hover { background: #34343a; }
         .ghost.half { flex: 1; min-width: 0; }
         .primary {
           padding: 14px; border: none; cursor: pointer;
           background: ${T.accent}; color: #ffffff;
           border-radius: ${T.radius}px; font-size: 12px; font-weight: 700;
-          font-family: ${T.mono}; text-transform: uppercase; letter-spacing: 0.1em;
+          font-family: ${T.ui}; text-transform: uppercase; letter-spacing: 0.1em;
           transition: opacity 0.12s;
         }
-        .primary:hover { opacity: 0.88; }
-
         /* technique chooser modal */
         .modalScrim {
           position: fixed; inset: 0; z-index: 60; display: flex;
@@ -2605,26 +2721,25 @@ export default function Home() {
           width: 100%; max-width: 460px; display: flex; flex-direction: column; gap: 14px;
           background: ${T.panelSolid}; border: 1px solid ${T.line};
           border-radius: ${T.radius}px; padding: 22px;
-          box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+          box-shadow: 6px 6px 0 #000;
         }
-        .modalTitle { font-family: ${T.mono}; font-size: 12px; font-weight: 700;
+        .modalTitle { font-family: ${T.ui}; font-size: 12px; font-weight: 700;
           letter-spacing: 0.14em; color: ${T.ink};
           display: flex; align-items: center; gap: 8px; }
         .modalTitle::after { content: ''; width: 7px; height: 7px; border-radius: 50%;
           background: ${T.accent}; }
-        .modalSub { font-family: ${T.mono}; font-size: 10px; line-height: 1.6;
+        .modalSub { font-family: ${T.ui}; font-size: 10px; line-height: 1.6;
           color: ${T.inkSoft}; }
         .techGrid { display: flex; gap: 12px; flex-wrap: wrap; }
         .techCard {
           flex: 1; min-width: 160px; text-align: left; cursor: pointer;
           display: flex; flex-direction: column; gap: 7px;
           background: ${T.pill}; border: 1px solid ${T.line};
-          border-radius: 10px; padding: 16px; transition: all 0.12s;
+          border-radius: 10px; padding: 16px;
         }
-        .techCard:hover { background: #34343a; border-color: ${T.inkSoft}; }
         .techCard.on { border-color: ${T.accent}; }
         .techName { font-size: 14px; font-weight: 700; color: ${T.ink}; }
-        .techDesc { font-family: ${T.mono}; font-size: 10px; line-height: 1.5; color: ${T.inkSoft}; }
+        .techDesc { font-family: ${T.ui}; font-size: 10px; line-height: 1.5; color: ${T.inkSoft}; }
 
         /* My artworks gallery (covers the editor when not editing) */
         .galleryScrim {
@@ -2633,7 +2748,7 @@ export default function Home() {
           padding: 40px 24px; background: ${T.bg};
         }
         .galleryLoading {
-          margin-top: 18vh; font-family: ${T.mono}; font-size: 12px;
+          margin-top: 18vh; font-family: ${T.ui}; font-size: 12px;
           letter-spacing: 0.1em; color: ${T.inkSoft};
         }
         .gallery {
@@ -2643,7 +2758,7 @@ export default function Home() {
         .brand.big { font-size: 22px; }
         .newBtn { width: auto; padding: 12px 18px; }
         .galleryEmpty {
-          font-family: ${T.mono}; font-size: 12px; line-height: 1.7; color: ${T.inkSoft};
+          font-family: ${T.ui}; font-size: 12px; line-height: 1.7; color: ${T.inkSoft};
           background: ${T.panelSolid}; border: 1px solid ${T.line};
           border-radius: ${T.radius}px; padding: 28px; text-align: center;
         }
@@ -2659,200 +2774,75 @@ export default function Home() {
           background: none; border: none; cursor: pointer; text-align: left; padding: 8px 10px;
           border-radius: 5px; transition: background 0.12s;
         }
-        .artOpen:hover { background: ${T.pill}; }
         .artName { font-size: 14px; font-weight: 700; color: ${T.ink};
           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .artMeta { font-family: ${T.mono}; font-size: 10px; color: ${T.inkSoft}; }
+        .artMeta { font-family: ${T.ui}; font-size: 10px; color: ${T.inkSoft}; }
         .artActions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
         .artActions button {
           border: none; background: ${T.pill}; color: ${T.ink}; cursor: pointer;
-          font-family: ${T.mono}; font-size: 9px; text-transform: uppercase;
+          font-family: ${T.ui}; font-size: 9px; text-transform: uppercase;
           letter-spacing: 0.04em; padding: 8px 9px; border-radius: 6px;
         }
-        .artActions button:hover { background: #34343a; }
-        .artActions .del:hover { color: #fff; background: ${T.accent}; }
         .galleryFoot { display: flex; gap: 8px; }
         .galleryHint { text-align: center; }
-      `}</style>
-    </div>
-  )
-}
 
-// minimal monochrome tool icons (inherit currentColor)
-function IconDraw() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 19l7-7 3 3-7 7-3-3z" />
-      <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
-      <path d="M2 2l7.586 7.586" />
-      <circle cx="11" cy="11" r="2" />
-    </svg>
-  )
-}
-function IconErase() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M20 20H7L3 16a2 2 0 010-3l9-9a2 2 0 013 0l5 5a2 2 0 010 3l-7 8" />
-      <path d="M9 11l5 5" />
-    </svg>
-  )
-}
-function IconSelect() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" strokeDasharray="3 3">
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-    </svg>
-  )
-}
-function IconLayers() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 2l9 5-9 5-9-5 9-5z" />
-      <path d="M3 12l9 5 9-5" />
-      <path d="M3 17l9 5 9-5" />
-    </svg>
-  )
-}
-function IconEye() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
-      <circle cx="12" cy="12" r="3" />
-    </svg>
-  )
-}
-function IconEyeOff() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M17.9 17.9A10.6 10.6 0 0112 19C5 19 1 12 1 12a18.5 18.5 0 014.2-5.1m3-1.6A10.6 10.6 0 0112 5c7 0 11 7 11 7a18.5 18.5 0 01-2.2 3.1" />
-      <path d="M9.9 9.9a3 3 0 004.2 4.2" />
-      <path d="M1 1l22 22" />
-    </svg>
-  )
-}
-function IconLock() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="3" y="11" width="18" height="11" rx="2" />
-      <path d="M7 11V7a5 5 0 0110 0v4" />
-    </svg>
-  )
-}
-function IconUnlock() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="3" y="11" width="18" height="11" rx="2" />
-      <path d="M7 11V7a5 5 0 019.9-1" />
-    </svg>
-  )
-}
+        /* ── interaction polish (Emil) ─────────────────────────────────────
+           One unified transition for every control (supersedes the per-class
+           background/opacity ones above) + scale-on-press feedback. The press
+           scale is the "the UI heard you" signal HCI calls visibility of system
+           status; the strong custom ease-out has more punch than CSS 'ease'. */
+        .stripBtn, .unitBtn, .seg, .ghost, .fileBtn, .primary, .newBtn, .sw,
+        .bigSwatch, .layerRow, .lpAdd, .lpEye, .lpLock, .savedApply, .techCard,
+        .artOpen, .artActions button, .x, .zoomCtl button {
+          transition: background 120ms ease, border-color 120ms ease,
+            color 120ms ease, opacity 120ms ease, box-shadow 120ms ease,
+            transform 140ms var(--ease-out);
+        }
+        .stripBtn:active, .unitBtn:active, .seg:active, .ghost:active,
+        .fileBtn:active, .primary:active, .newBtn:active, .sw:active,
+        .bigSwatch:active, .lpAdd:active, .lpEye:active, .lpLock:active,
+        .savedApply:active, .techCard:active, .artOpen:active,
+        .artActions button:active, .x:active, .zoomCtl button:active {
+          transform: scale(0.96);
+        }
+        /* a disabled control must not pretend to respond */
+        .ghost:disabled:active { transform: none; }
 
-// inline-labeled input pill (signature look, spec §7.5).
-// While focused it edits a local draft string, so the field can be cleared
-// to type a fresh number (a clamped controlled input made that impossible);
-// the real value only updates on valid input and snaps back on blur.
-function Pill({ value, label, onChange, step = 1, text = false }) {
-  const [draft, setDraft] = useState(null)
-  return (
-    <div className="pill">
-      <input
-        className="pillInput"
-        type={text ? 'text' : 'number'}
-        value={draft !== null ? draft : value}
-        step={step}
-        onFocus={() => setDraft(String(value))}
-        onChange={(e) => {
-          const v = e.target.value
-          setDraft(v)
-          if (text) {
-            onChange(v)
-            return
+        /* respect reduced-motion: drop the movement, keep colour/opacity fades */
+        @media (prefers-reduced-motion: reduce) {
+          .stripBtn:active, .unitBtn:active, .seg:active, .ghost:active,
+          .fileBtn:active, .primary:active, .newBtn:active, .sw:active,
+          .bigSwatch:active, .lpAdd:active, .lpEye:active, .lpLock:active,
+          .savedApply:active, .techCard:active, .artOpen:active,
+          .artActions button:active, .x:active, .zoomCtl button:active {
+            transform: none;
           }
-          const n = parseFloat(v)
-          if (!Number.isNaN(n)) onChange(n)
-        }}
-        onBlur={() => setDraft(null)}
-      />
-      <span className="pillLabel">{label}</span>
-      <style jsx>{`
-        .pill {
-          flex: 1; display: flex; align-items: baseline; gap: 4px;
-          background: ${T.pill}; border: none;
-          border-radius: ${T.radius}px; padding: 9px 12px; min-width: 0;
         }
-        .pillInput {
-          border: none; outline: none; width: 100%; min-width: 0;
-          font-size: 14px; font-weight: 600; color: ${T.ink}; background: none;
-          font-family: ${T.mono}; -moz-appearance: textfield;
+
+        /* Hover only on real pointers. On touch (iPad — the primary device)
+           :hover sticks after a tap, leaving controls stuck highlighted; the
+           :active press-scale above is the touch feedback instead. */
+        @media (hover: hover) and (pointer: fine) {
+          .zoomCtl button:hover { background: #ececec; }
+          .stripBtn:hover { color: ${T.ink}; background: #ececec; }
+          .lpAdd:hover { background: #ececec; }
+          .layerRow:hover { background: #ececec; }
+          .lpEye:hover, .lpLock:hover { color: ${T.ink}; }
+          .layerActions button:hover { background: #ececec; }
+          .unitBtn:hover { color: ${T.ink}; }
+          .ghost:disabled:hover { background: ${T.pill}; }
+          .seg:hover { background: #ececec; }
+          .savedApply:hover { background: #ececec; }
+          .x:hover { color: ${T.accent}; }
+          .ghost:hover, .fileBtn:hover { background: #ececec; }
+          .primary:hover { opacity: 0.88; }
+          .techCard:hover { background: #ececec; border-color: ${T.inkSoft}; }
+          .artOpen:hover { background: ${T.pill}; }
+          .artActions button:hover { background: #ececec; }
+          .artActions .del:hover { color: #fff; background: ${T.accent}; }
         }
-        /* remove the number-input spinner / scroll buttons (clean minimal) */
-        .pillInput::-webkit-outer-spin-button,
-        .pillInput::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-        .pillLabel { font-size: 9px; color: ${T.inkSoft}; font-weight: 600; flex-shrink: 0;
-          font-family: ${T.mono}; text-transform: uppercase; letter-spacing: 0.08em; }
       `}</style>
     </div>
   )
 }
 
-// press-and-hold button: the action fires only after `duration` ms of
-// continuous press (release/leave cancels). A sweeping fill shows progress —
-// no confirm dialog needed, and the action is undo-able anyway.
-function HoldButton({ duration = 700, onHold, children }) {
-  const timer = useRef(null)
-  const [holding, setHolding] = useState(false)
-  const start = (e) => {
-    e.preventDefault()
-    setHolding(true)
-    timer.current = setTimeout(() => {
-      setHolding(false)
-      onHold()
-    }, duration)
-  }
-  const cancel = () => {
-    setHolding(false)
-    clearTimeout(timer.current)
-  }
-  return (
-    <button
-      className={`holdBtn ${holding ? 'holding' : ''}`}
-      onPointerDown={start}
-      onPointerUp={cancel}
-      onPointerLeave={cancel}
-      onPointerCancel={cancel}
-    >
-      <span className="holdFill" style={{ transitionDuration: `${duration}ms` }} />
-      <span className="holdLabel">{children}</span>
-      <style jsx>{`
-        .holdBtn {
-          position: relative; overflow: hidden; touch-action: none;
-          padding: 12px; border: none; background: ${T.pill}; color: ${T.inkSoft};
-          border-radius: 10px; cursor: pointer; font-size: 12px; font-weight: 600;
-          text-align: center; width: 100%; -webkit-user-select: none; user-select: none;
-        }
-        .holdBtn:hover { color: ${T.ink}; }
-        .holdFill {
-          position: absolute; inset: 0; background: ${T.accent}; opacity: 0.85;
-          transform: scaleX(0); transform-origin: left;
-          transition-property: transform; transition-timing-function: linear;
-        }
-        .holdBtn.holding .holdFill { transform: scaleX(1); }
-        .holdBtn.holding .holdLabel { color: #ffffff; }
-        .holdLabel { position: relative; }
-      `}</style>
-    </button>
-  )
-}
-
-function clampNum(v, lo, hi) {
-  if (isNaN(v)) return lo
-  return Math.min(hi, Math.max(lo, v))
-}

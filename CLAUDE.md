@@ -22,6 +22,7 @@ geometry so what the designer draws is what the artisan makes.
 npm run dev      # Vite dev server (http://localhost:3000)
 npm run build    # production build → dist/
 npm run preview  # serve the production build locally
+npm run lint     # ESLint (flat config in eslint.config.js)
 ```
 
 **Stack: Vite + React 18** (migrated off the original Next 9 / React 16 fork).
@@ -30,10 +31,15 @@ npm run preview  # serve the production build locally
 base path — set in `vite.config.js` (`base`). Any `next.*` / `out/` references
 are dead Etch/Next artifacts.
 
-There is **no test suite, linter, or typechecker** configured. Verification is
-visual: run `npm run dev`, open the app, and compare the rendered grid against
-`assets/MacBook Air - 1.png` (the spec mandates overlay verification — geometry
-must be checked against the mockup, never assumed; that was a prior failure).
+**ESLint** is configured (`eslint.config.js`, flat config) and currently passes
+clean. It is tuned to find real problems (dead code, undefined names): the
+React-Compiler *purity* rules and `react-hooks/exhaustive-deps` are deliberately
+OFF — the hot render path drives through refs + rAF on purpose, so those rules
+are noise here, not bugs. There is **no test suite or typechecker** yet.
+Behaviour verification is still visual: run `npm run dev`, open the app, and
+compare the rendered grid against `assets/MacBook Air - 1.png` (the spec
+mandates overlay verification — geometry must be checked against the mockup,
+never assumed; that was a prior failure).
 
 > Live design decisions + open issues are tracked in `DESIGN_DECISIONS.md`
 > (the single source of truth). Read it before changing UI/behaviour.
@@ -44,9 +50,17 @@ must be checked against the mockup, never assumed; that was a prior failure).
   with React 18 `createRoot` (no StrictMode).
 - **`src/App.jsx`** (the whole app as one React component, exported default
   `Home`). Holds all state (bead map, tool, color, palettes, background, bead
-  size, canvas size, zoom, orientation, guides), renders to an HTML `<canvas>`,
-  handles pointer/drag/zoom interaction, and contains all UI + styled-jsx. The
-  `Pill` / `HoldButton` components and `clampNum` live at the bottom.
+  size, canvas size, display unit, zoom, orientation, guides), renders to an HTML `<canvas>`,
+  handles pointer/drag/zoom interaction, and contains the panel/canvas/gallery
+  JSX + two `<style jsx>` blocks (the ~370-line CSS wall is still inline — moving
+  it cleanly is the CSS-variables refactor, not yet done).
+- **`src/theme.js`** — the `T` design-token object (colours, radius, font).
+- **`src/constants.js`** — constant *values*: storage keys, default palette, unit
+  conversion tables (`MM_PER`/`UNIT_LABEL`), history cap, tree names.
+- **`src/util.js`** — small pure *helpers*: `key`, `clampNum`, `round2`,
+  `screenToDoc`, `timeAgo`, `nextTreeName`.
+- **`src/components/`** — extracted leaf UI: `Pill.jsx`, `HoldButton.jsx`,
+  `icons.jsx` (the 8 SVG tool icons). Each owns its own styled-jsx.
 - **`src/lib/geometry.js`** — all grid math, pure and separate. Exports
   `makeGeometry`, `beadCountFromCm`, `beadExists`, `beadAt` (hit-test),
   `nearestBead` (closest bead, no radius cutoff — for drag-fill), `beadPath`
@@ -54,8 +68,9 @@ must be checked against the mockup, never assumed; that was a prior failure).
 - **`src/lib/chart.js`** — the printed-chart renderer (outlined beads, guide
   lines, edge numbers, colour-key legend) shared by the on-screen guides overlay
   and the PNG export.
-- **`src/techniques/`** — per-weave grid rules (`index.js` registry +
-  `threeBead.js` / `oneBead.js`). One artwork = one technique, chosen up front.
+- **`src/techniques/`** — per-weave grid rules (`index.js` registry + `jat.js`,
+  the only technique now; the beadwork `threeBead.js`/`oneBead.js` were removed —
+  see git history). One artwork = one technique, chosen up front.
   `App.jsx` and `chart.js` call through the **active technique** (`tech.beadExists`,
   `tech.beadPath`, `tech.makeGeometry`, `tech.floodNeighbors`, `tech.snapPlace`,
   pattern parity …) — they no longer import 3-bead math directly. `geometry.js`
@@ -87,6 +102,18 @@ values and rationale.
   counts via `beadCountFromCm`) and **screen** (bead width `Bw = 26 * zoom`, with
   `Bh` following the real bead ratio). The physical layer makes screen and real
   weave agree.
+- **Canvas size and cell size are independent, and both are document settings —
+  not edits, so they are NOT on the undo stack.** `canvasCm` (stored cm) fixes
+  the physical canvas; `beadMM` (stored mm, cross-stitch cells stay square so
+  `w === h`) sets one cell. Changing the cell size keeps the canvas the cm it's
+  set to and just changes how many stitches fit (density). Both are plain
+  `useState` that never go through `commit`/`pushHistory`, so Ctrl+Z leaves them
+  alone (a stated requirement, 2026-06-17). Both have UI controls in the
+  "Canvas size" card; the cell size used to be a fixed 3-value list (removed).
+- **Display unit** (`unit`: `cm` | `mm` | `in`, default cm) is purely a UI layer
+  over the cm/mm storage — `canvasToU`/`canvasFromU` and `cellToU`/`cellFromU`
+  (base = mm, via `MM_PER`) convert for the pills, labels and status bar. It is
+  saved with the design and restored.
 - `beadAt` hit-tests a pixel to the nearest bead using normalized oval distance,
   searching only the 3×3 neighborhood of the approximate cell.
 
@@ -95,6 +122,12 @@ values and rationale.
 - **Tools:** `draw`, `erase`, `fill`. Draw/erase paint single beads and support
   drag (pointer down sets `dragging`, move repaints). One oval = one fillable
   cell — never treat a 3-bead group as one paint unit (a prior failure, spec §5).
+- **Brush footprint preview:** on idle pen/mouse hover (not touch — fingers
+  don't hover), `drawScene` faintly highlights the exact cells the brush would
+  hit (`hoverCellsRef` via `brushCells`, repainted through the rAF path; cleared
+  on press and pointer-leave). This is the *visible* brush-size feedback to go
+  with the numeric slider — visibility of system status. Muted ink only, no
+  accent hue (spec §7.5).
 - **Flood fill** walks staggered neighbors (left/right same row + 4 nestled
   diagonals) and stops at differently-colored beads (boundary fill).
 - **`drawScene(ctx, { forExport })`** is the single render path for both the
@@ -110,8 +143,8 @@ values and rationale.
 
 No backend. Saved color palettes live in `localStorage` under
 `beadwork3_palettes_v1`; "Save artwork" persists the whole design (beads,
-canvas, palette, background) under `beadwork3_design_v1` and auto-restores it
-on load.
+canvas, cell size, display unit, palette, background) under `beadwork3_design_v1`
+and auto-restores it on load.
 
 ## UI conventions (spec §7.5 — non-negotiable)
 

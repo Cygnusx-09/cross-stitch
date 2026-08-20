@@ -4,9 +4,10 @@
 // renderer call through the active technique instead of hard-coding grid math.
 // The shared geometry-method factory lives in ./defineTechnique.
 //
-// This is the Jat cross-stitch tool: jat is the only registered technique. The
-// beadwork techniques (threeBead.js / oneBead.js) are kept on disk for reference
-// but unregistered — re-add them here to bring multi-technique back.
+// This is the Jat cross-stitch tool: jat is the only technique. To add another
+// weave, create a new module here (see jat.js + defineTechnique.js) and add it
+// to the TECHNIQUES array. (The old beadwork techniques were removed; see git
+// history if you need the 3-bead / 1-bead lattice maths.)
 import jat from './jat'
 
 export const TECHNIQUES = [jat]
